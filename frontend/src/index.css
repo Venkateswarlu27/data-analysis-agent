@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root {
+  height: 100%;
+  background: #F9FAFB;
+  color: #111827;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #D1D5DB; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #9CA3AF; }
+
+@keyframes spin     { to { transform: rotate(360deg); } }
+@keyframes fadeIn   { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes blink    { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+@keyframes pulse    { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+
+.spin        { animation: spin 0.8s linear infinite; }
+.fade-in     { animation: fadeIn 0.25s ease forwards; }
+.cursor      { display: inline-block; width: 2px; height: 1em; background: #6366F1; margin-left: 1px; vertical-align: text-bottom; animation: blink 1s step-end infinite; }
+.drop-active { border-color: #6366F1 !important; background: #EEF2FF !important; }
+.pulse-anim  { animation: pulse 1.4s ease-in-out infinite; }

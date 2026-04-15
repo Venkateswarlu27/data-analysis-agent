@@ -1,0 +1,415 @@
+================================================================================
+  PROJECT 3: AGENTIC DATA ANALYSIS PLATFORM
+  Full-Stack AI Application with LangGraph + Matplotlib + Email Delivery
+================================================================================
+
+OVERVIEW
+--------
+An end-to-end autonomous data analysis system. The user uploads any CSV file,
+optionally types a plain-English question, and provides their email address.
+A 6-stage LangGraph pipeline then: profiles the data, plans the right analyses,
+writes Python code to execute those analyses, runs the code in a sandboxed
+subprocess (with automatic self-repair on failure), generates a business-language
+narrative, and emails a polished HTML report with embedded charts — all without
+the user staying on the page.
+
+This is a fire-and-forget system. The user uploads, submits, and closes the
+browser. The report arrives in their inbox.
+
+
+WHAT IT DOES (User Perspective)
+--------------------------------
+1.  User drops a CSV onto the upload zone (or clicks to browse).
+2.  User types their email address.
+3.  User optionally types a specific question (e.g. "Which product category
+    had the highest growth last quarter?"). If left blank, the system does
+    exploratory analysis automatically.
+4.  User clicks "Analyse my data" — and can close the tab immediately.
+5.  The LangGraph pipeline runs server-side:
+    - SCHEMA COMPREHENSION  profiles every column, detects types, finds
+                            time series, categoricals, and metrics
+    - ANALYSIS PLANNER      translates the question (or infers the best analyses)
+                            into a structured plan with up to 4 specific analyses
+    - CODE GENERATOR        writes a complete, defensive Python script that
+                            produces charts and a statistics dictionary
+    - SANDBOXED EXECUTOR    runs the code in a subprocess with a 90-second timeout
+    - SELF-REPAIR LOOP      if execution fails, the full traceback is fed back to
+                            the Code Generator which rewrites the script (up to 3 attempts)
+    - NARRATIVE GENERATOR   reads the statistics and writes a business-language
+                            3-4 paragraph insight report
+    - EMAIL DELIVERY        builds an HTML email with inline chart images and
+                            a CSV stats attachment, sends via SMTP
+6.  The browser shows a live animated pipeline with per-node status indicators.
+    When the pipeline finishes, the narrative and chart thumbnails appear in the
+    browser as well (for users who stayed on the page).
+
+
+ARCHITECTURE
+------------
+  [Browser]
+     |
+     | POST /analyze  (multipart: CSV file + email + optional query)
+     v
+  [FastAPI Backend — port 8003]  ← returns immediately with job_id (202)
+     |
+     | asyncio.create_task()  (non-blocking, does not block the HTTP response)
+     |
+     v
+  [LangGraph Pipeline — graph/pipeline.py]
+     |
+     |-- pandas              profile CSV (no external profiling library)
+     |-- GPT-4o              schema comprehension, planning, code generation,
+     |   |                    narrative generation, self-repair
+     |   |
+     |   +-- subprocess      execute generated code in isolation
+     |       |               (captures stdout ANALYSIS_RESULTS: JSON + chart files)
+     |       +-- matplotlib  generate PNG charts inside the subprocess
+     |
+     |-- SMTP / SMTP_MOCK    send HTML email with inline images + CSV attachment
+     |
+     | asyncio.Queue → SSE stream  GET /stream/{job_id}
+     v
+  [React Frontend — port 5176]
+     |-- UploadForm       CSV drag-drop, email, optional query
+     |-- PipelineStatus   6 live node cards + schema panel + plan preview
+     |-- NodeCard         per-node step badge, status spinner/checkmark
+     |-- App.jsx          SSE consumer, phase state machine, results display
+
+
+FILE STRUCTURE
+--------------
+  data-analysis-platform/
+  |
+  +-- backend/
+  |   +-- api.py                   FastAPI app, /analyze, /stream/{job_id},
+  |   |                             /chart/{job_id}/{filename}, /health
+  |   +-- config.py                Loads .env, OPENAI_API_KEY, SMTP settings,
+  |   |                             MAX_FILE_MB, MAX_RETRIES, EXEC_TIMEOUT_SEC
+  |   +-- graph/
+  |   |   +-- state.py             AnalysisState TypedDict (all pipeline state)
+  |   |   +-- pipeline.py          LangGraph build_pipeline(queue) — 7 closure nodes
+  |   |   +-- executor.py          execute_code() — subprocess runner with timeout
+  |   +-- email_sender/
+  |   |   +-- mailer.py            send_analysis_email(), send_failure_email()
+  |   |                             HTML builder, inline chart embedding, CSV attachment
+  |   +-- prompts/
+  |   |   +-- templates.py         SCHEMA_SYSTEM, PLAN_SYSTEM_QUERY,
+  |   |                             PLAN_SYSTEM_EXPLORATORY, CODE_SYSTEM,
+  |   |                             REPAIR_SYSTEM, NARRATIVE_SYSTEM
+  |   +-- requirements.txt
+  |   +-- .env
+  |
+  +-- frontend/
+      +-- src/
+      |   +-- App.jsx              SSE consumer, idle/running/done/error state machine
+      |   +-- components/
+      |       +-- Header.jsx
+      |       +-- UploadForm.jsx   drag-drop CSV zone, email, query textarea
+      |       +-- PipelineStatus.jsx  6-node pipeline view + schema + plan panels
+      |       +-- NodeCard.jsx     single node status card with step badge
+      +-- index.html
+      +-- vite.config.js           Port 5176, proxies /api → localhost:8003
+      +-- package.json
+
+
+KEY TECHNICAL DETAILS
+---------------------
+Agent Framework      : LangGraph (StateGraph with conditional edges)
+LLM                  : GPT-4o (temperature 0 for code generation and repair)
+Data Profiling       : Pure pandas — no external profiler libraries
+Code Sandboxing      : subprocess.run([sys.executable, code_path]) with timeout
+Result Protocol      : Generated code prints "ANALYSIS_RESULTS: {json}" to stdout;
+                       chart files written to output_dir as PNG
+Self-Repair Loop     : executor → code_generator (up to 3 retries with full traceback)
+Email               : MIMEMultipart/related with inline CID images + CSV attachment
+SMTP Mock mode       : Set SMTP_MOCK=true in .env to save email as HTML file to disk
+                       instead of actually sending (great for development)
+Chart serving        : GET /chart/{job_id}/{filename} endpoint serves PNG files from
+                       the temp output directory
+Backend port         : 8003
+Frontend port        : 5176
+SSE timeout          : 300 seconds per node (pipeline total can exceed this for
+                       large files — increase per-step timeouts in pipeline.py)
+Max file size        : Default 50 MB (configurable via MAX_FILE_MB in .env)
+Max retries          : Default 3 (configurable via MAX_RETRIES in .env)
+Exec timeout         : Default 90s (configurable via EXEC_TIMEOUT_SEC in .env)
+
+
+LANGGRAPH NODE SEQUENCE
+-----------------------
+  schema_comprehension
+    → analysis_planner
+      → code_generator
+        → sandboxed_executor
+          → [if success]  narrative_generator → email_delivery → cleanup → END
+          → [if failure, retry < MAX_RETRIES]  code_generator  (loop back)
+          → [if failure, retries exhausted]    email_delivery  (failure notice)
+                                                → cleanup → END
+
+
+ANALYSISSTATE SCHEMA  (backend/graph/state.py)
+------------------------------------------------
+  job_id             : str
+  csv_path           : str              (temp file path of uploaded CSV)
+  output_dir         : str              (temp directory for charts + email)
+  user_query         : str              (empty = exploratory)
+  user_email         : str
+
+  raw_profile        : Dict             (pandas .describe() + dtypes + head)
+  dataset_description: str              (LLM-generated one-paragraph description)
+  time_column        : Optional[str]    (detected time/date column)
+  categorical_columns: List[str]
+  metric_columns     : List[str]
+  analysis_title     : str
+
+  analysis_plan      : Dict             (structured plan: list of analysis objects)
+
+  generated_code     : str              (complete Python script)
+  exec_success       : bool
+  exec_statistics    : Dict[str,str]    (key metrics extracted from executed code)
+  chart_paths        : List[str]        (paths to generated PNG files)
+  error_log          : str              (traceback if execution failed)
+  retry_count        : int
+
+  narrative          : str              (business-language report)
+  email_sent         : bool
+  error              : Optional[str]
+
+
+SSE EVENT TYPES (backend → frontend)
+--------------------------------------
+  node_start          { node, label }
+  node_done           { node, meta }
+  node_error          { node, meta }
+  schema_done         { schema: { dataset_description, time_column,
+                                   categorical_columns, metric_columns,
+                                   quality_issues, suggested_questions } }
+  plan_done           { plan: { title, analyses: [ {title, type, ...} ] } }
+  execution_success   { attempt, charts: [path,...], charts_count, stats_preview }
+  execution_failure   { attempt, retry_count, max_retries, error_preview }
+  narrative_done      { narrative }
+  email_sent          { to, mock, mock_path, success }
+  pipeline_done       {}
+  error               { message }
+
+
+ENVIRONMENT VARIABLES  (backend/.env)
+--------------------------------------
+  OPENAI_API_KEY=sk-...
+  OPENAI_MODEL=gpt-4o              (optional, default: gpt-4o)
+
+  SMTP_MOCK=true                   (true = save HTML to disk, false = send real email)
+  SMTP_HOST=smtp.gmail.com         (only needed when SMTP_MOCK=false)
+  SMTP_PORT=587
+  SMTP_USER=your@gmail.com
+  SMTP_PASSWORD=your-app-password
+  SMTP_FROM=your@gmail.com
+
+  MAX_FILE_MB=50                   (optional, default: 50)
+  MAX_RETRIES=3                    (optional, default: 3)
+  EXEC_TIMEOUT_SEC=90              (optional, default: 90)
+
+
+================================================================================
+  HOW TO RUN — STEP BY STEP
+================================================================================
+
+PREREQUISITES
+-------------
+  - Python 3.11 or 3.12 installed
+  - Node.js 18+ and npm installed
+  - An OpenAI API key      (https://platform.openai.com)
+  - A CSV data file to test with (any tabular data: sales, logs, survey results)
+  - For real email delivery: SMTP credentials (Gmail app password recommended)
+
+STEP 1 — Set up the backend environment
+-----------------------------------------
+  Open a terminal and navigate to the backend folder:
+
+    cd "data-analysis-platform/backend"
+
+  Create a Python virtual environment:
+
+    python3 -m venv venv
+
+  Activate it:
+    macOS / Linux:   source venv/bin/activate
+    Windows:         venv\Scripts\activate
+
+  Install dependencies:
+
+    pip install -r requirements.txt
+
+  This installs FastAPI, LangGraph, pandas, matplotlib, seaborn, and others.
+  Allow 2-3 minutes for the full install.
+
+STEP 2 — Configure environment variables
+------------------------------------------
+  The .env file exists at backend/.env. Open it and confirm / add:
+
+    OPENAI_API_KEY=sk-your-openai-key-here
+    SMTP_MOCK=true
+
+  The default SMTP_MOCK=true means the email is saved as an HTML file on disk
+  instead of actually being sent. This is perfect for development and testing.
+
+  When you are ready to send real emails, set:
+    SMTP_MOCK=false
+    SMTP_HOST=smtp.gmail.com
+    SMTP_PORT=587
+    SMTP_USER=your@gmail.com
+    SMTP_PASSWORD=your-gmail-app-password   (NOT your login password — create an
+                                             App Password at myaccount.google.com)
+    SMTP_FROM=your@gmail.com
+
+STEP 3 — Start the backend server
+-----------------------------------
+  From inside the backend/ folder (with venv activated):
+
+    uvicorn api:app --host 0.0.0.0 --port 8003 --reload
+
+  You should see:
+    INFO:     Uvicorn running on http://0.0.0.0:8003
+    INFO:     Application startup complete.
+
+  Test it is alive:
+
+    curl http://localhost:8003/health
+    # Expected: {"ok": true}
+
+STEP 4 — Set up the frontend
+------------------------------
+  Open a NEW terminal tab:
+
+    cd "data-analysis-platform/frontend"
+
+  Install dependencies (already done, but run if node_modules is missing):
+
+    npm install
+
+  Start the development server:
+
+    npm run dev
+
+  You should see:
+    Local:   http://localhost:5176/
+
+STEP 5 — Run an analysis
+--------------------------
+  Open your browser and go to:   http://localhost:5176
+
+  1. Drop a CSV file onto the upload zone (or click to browse).
+     Good test datasets:
+       - Any Kaggle CSV (sales, HR, financial, e-commerce)
+       - The classic Titanic dataset  (titanic.csv)
+       - Any spreadsheet exported to CSV from Excel/Google Sheets
+       - Your own business data
+
+  2. Enter your email address in the email field.
+
+  3. Optionally type a question. Examples:
+       - "What are the main drivers of revenue growth?"
+       - "Which customer segments are most profitable?"
+       - "Are there any seasonal patterns in sales?"
+       - (leave blank for automatic exploratory analysis)
+
+  4. Click "Analyse my data".
+
+  5. Watch the live pipeline:
+       - Schema Comprehension  (instant — pandas profiling)
+       - Analysis Planner      (5-15 seconds — GPT-4o reads your schema)
+       - Code Generator        (10-30 seconds — generates matplotlib script)
+       - Sandboxed Executor    (5-90 seconds — runs the code, makes charts)
+       - Narrative Generator   (10-20 seconds — writes insight report)
+       - Email Delivery        (instant — sends or saves mock HTML)
+
+  6. On the pipeline panel you will see:
+       - The dataset description and detected column types (after schema step)
+       - The list of planned analyses (after planner step)
+       - A retry counter on Code Generator if execution failed and is retrying
+
+  7. When done:
+       - A green banner confirms the email was sent (or shows the mock file path)
+       - The narrative report appears in the browser
+       - Any chart thumbnails are shown (served via /api/chart/...)
+
+STEP 6 — View the mock email (SMTP_MOCK=true)
+----------------------------------------------
+  When SMTP_MOCK is enabled, the email is NOT sent. Instead it is saved as:
+
+    /tmp/analysis_<job_id>_xxxxx/email_preview_<job_id>.html
+
+  The exact path is shown in the browser's green email banner.
+  Open that path in your browser to see the full HTML email as it would appear
+  in an inbox, including inline charts and the stats CSV attachment link.
+
+  To find it from the terminal:
+
+    ls /tmp/analysis_*/email_preview_*.html
+
+STEP 7 — Testing with a minimal CSV
+-------------------------------------
+  If you don't have a CSV handy, create a quick test file:
+
+    echo "month,product,revenue,units
+    Jan,Widget A,12000,450
+    Jan,Widget B,8500,200
+    Feb,Widget A,13500,500
+    Feb,Widget B,9200,220
+    Mar,Widget A,11800,430
+    Mar,Widget B,10100,250" > test_sales.csv
+
+  Upload test_sales.csv, enter any email, and leave the query blank.
+  The system will detect month as a time column, product as categorical,
+  and revenue/units as metrics — and produce a meaningful exploratory analysis.
+
+PRODUCTION BUILD (optional)
+-----------------------------
+    cd "data-analysis-platform/frontend"
+    npm run build
+    # Output in frontend/dist/
+
+  To serve from FastAPI (add to api.py):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory="../frontend/dist", html=True), name="static")
+    # Run: uvicorn api:app --port 8003
+
+TROUBLESHOOTING
+---------------
+  "File exceeds 50 MB limit"
+      → Reduce MAX_FILE_MB in .env, or compress/sample your CSV before uploading.
+
+  Code Generator keeps retrying / "retry count 3 of 3"
+      → The generated code is crashing repeatedly. Check backend logs to see the
+        traceback. Common causes:
+          - Non-UTF-8 characters in the CSV (try: iconv -f latin1 -t utf-8)
+          - Mixed data types in a column (numbers stored as strings)
+          - Date columns in an unusual format that pandas can't parse
+        After 3 retries, a failure email is sent explaining what to check.
+
+  "Email sent" but no email arrives
+      → SMTP_MOCK may be true. Check backend/.env.
+        If SMTP_MOCK=false, check your spam folder, and verify the Gmail App
+        Password is correct (not your login password).
+
+  Charts not visible in browser
+      → Chart files are served from /api/chart/{job_id}/{filename}.
+        The job's temp directory is cleaned up after a server restart.
+        Charts are always embedded in the email regardless.
+
+  "CORS error" in browser console
+      → Make sure frontend runs on port 5176 and backend on 8003.
+        If you change ports, update vite.config.js (proxy target) and
+        api.py (allow_origins).
+
+  "Pipeline timed out" SSE error
+      → The code took longer than 90 seconds to execute (large dataset + complex
+        analysis). Increase EXEC_TIMEOUT_SEC in .env.
+
+  Analysis not relevant to my question
+      → Rephrase your query to be more specific. The planner is a zero-shot LLM
+        call — the more concrete the question, the better the analysis plan.
+        Example: instead of "analyze sales", try "which region had the lowest
+        revenue growth rate in Q3 and what is driving it?"
+
+================================================================================
